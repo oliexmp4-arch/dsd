@@ -9,7 +9,7 @@ jobs:
       - name: Compile DLLs
         run: |
           g++ -O2 -shared -static -o CustomCursor.dll dllmain.cpp -luser32
-          g++ -O2 -shared -static -o ShoulderOffset.dll ShoulderOffset.cpp -luser32
+          g++ -O2 -shared -static -o ShoulderOffset.dll ShoulderOffset.cpp -luser32 -ld3d11 -ldxgi
       - name: Upload DLLs
         uses: actions/upload-artifact@v4
         with:
