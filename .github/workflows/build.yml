@@ -1,4 +1,4 @@
-name: Build DSR Cursor DLL
+name: Build DSR Mods
 on: [push]
 
 jobs:
@@ -6,10 +6,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile CustomCursor.dll
-        run: g++ -O2 -shared -static -o CustomCursor.dll dllmain.cpp -luser32
-      - name: Upload DLL
+      - name: Compile DLLs
+        run: |
+          g++ -O2 -shared -static -o CustomCursor.dll dllmain.cpp -luser32
+          g++ -O2 -shared -static -o ShoulderOffset.dll ShoulderOffset.cpp -luser32
+      - name: Upload DLLs
         uses: actions/upload-artifact@v4
         with:
-          name: CustomCursor
-          path: CustomCursor.dll
+          name: DSR-Mods
+          path: |
+            CustomCursor.dll
+            ShoulderOffset.dll
