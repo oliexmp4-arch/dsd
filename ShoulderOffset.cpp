@@ -1,109 +1,107 @@
 #include <windows.h>
-#include <cstdint>
+#include <d3d11.h>
+#include <cstdio>
 #include <cstring>
 
-float g_SideOffset = 0.55f; // Moves camera right -> puts character on the left (GTA 5 style)
+float g_SideOffset = -0.22f; // Clip-space X shift (-0.22 puts character on the left like GTA 5)
 bool g_Enabled = true;
 
-uintptr_t FindSignature(const uint8_t* pattern, const char* mask) {
-    HMODULE hMod = GetModuleHandleA(nullptr);
-    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(hMod);
-    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(reinterpret_cast<uint8_t*>(hMod) + dos->e_lfanew);
-    uintptr_t base = reinterpret_cast<uintptr_t>(hMod);
-    size_t size = nt->OptionalHeader.SizeOfImage;
-    size_t len = std::strlen(mask);
+void WriteLog(const char* msg) {
+    FILE* f = nullptr;
+    fopen_s(&f, "shoulder_debug.log", "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+}
 
-    for (size_t i = 0; i < size - len; i++) {
-        bool ok = true;
-        for (size_t j = 0; j < len; j++) {
-            if (mask[j] != '?' && pattern[j] != *reinterpret_cast<uint8_t*>(base + i + j)) {
-                ok = false;
-                break;
+typedef HRESULT(WINAPI* Map_t)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+typedef void(WINAPI* Unmap_t)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+
+Map_t fpMap = nullptr;
+Unmap_t fpUnmap = nullptr;
+
+ID3D11Resource* g_LastRes = nullptr;
+void* g_LastData = nullptr;
+bool g_LoggedBuffer = false;
+
+HRESULT WINAPI DetourMap(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped) {
+    HRESULT hr = fpMap(ctx, res, sub, type, flags, mapped);
+    if (SUCCEEDED(hr) && mapped && mapped->pData && type == D3D11_MAP_WRITE_DISCARD) {
+        g_LastRes = res;
+        g_LastData = mapped->pData;
+    }
+    return hr;
+}
+
+void WINAPI DetourUnmap(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub) {
+    if (g_Enabled && res == g_LastRes && g_LastData) {
+        D3D11_RESOURCE_DIMENSION dim;
+        res->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+            D3D11_BUFFER_DESC desc;
+            static_cast<ID3D11Buffer*>(res)->GetDesc(&desc);
+            if (desc.ByteWidth >= 256 && desc.ByteWidth <= 2048) {
+                float* f = reinterpret_cast<float*>(g_LastData);
+                for (int offset = 0; offset <= 32; offset += 16) {
+                    if (f[offset + 11] == 1.0f && f[offset + 15] == 0.0f && f[offset + 0] > 0.5f && f[offset + 5] > 0.5f) {
+                        if (!g_LoggedBuffer) {
+                            WriteLog("Found DSR Projection Matrix! Applying GTA 5 shoulder shift.");
+                            g_LoggedBuffer = true;
+                        }
+                        f[offset + 8] += g_SideOffset;
+                        break;
+                    }
+                }
             }
         }
-        if (ok) return base + i;
     }
-    return 0;
-}
-
-// Inline hook shellcode that shifts the 4x4 camera transform matrix in RAX/RCX along its Right vector
-uint8_t* g_Trampoline = nullptr;
-
-extern "C" void __stdcall ShiftCameraMatrix(float* mat) {
-    if (!g_Enabled || !mat) return;
-    // Validate that rows 0..2 look like unit basis vectors before modifying translation (mat[12..14])
-    float lenSq = mat[0] * mat[0] + mat[1] * mat[1] + mat[2] * mat[2];
-    if (lenSq > 0.90f && lenSq < 1.10f) {
-        mat[12] += mat[0] * g_SideOffset;
-        mat[13] += mat[1] * g_SideOffset;
-        mat[14] += mat[2] * g_SideOffset;
-    }
-}
-
-bool InstallCameraHook() {
-    // AOB for ChrCam / FollowCam matrix write in DarkSoulsRemastered.exe (works across 1.3.0.0 & 1.03.1)
-    // movaps [rcx+30h], xmm0  (0F 29 41 30) preceded by camera basis matrix stores
-    const uint8_t pat[] = { 0x0F, 0x29, 0x41, 0x00, 0x0F, 0x29, 0x49, 0x10, 0x0F, 0x29, 0x51, 0x20, 0x0F, 0x29, 0x59, 0x30 };
-    const char* mask = "xxxxxxxxxxxxxxxx";
-
-    uintptr_t target = FindSignature(pat, mask);
-    if (!target) return false;
-
-    // Allocate executable trampoline near the module
-    g_Trampoline = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!g_Trampoline) return false;
-
-    // Build trampoline: execute original 16 bytes, save volatile regs, call ShiftCameraMatrix(rcx), restore & jump back
-    uint8_t* p = g_Trampoline;
-    std::memcpy(p, reinterpret_cast<void*>(target), 16); // original 4x movaps
-    p += 16;
-
-    const uint8_t stub[] = {
-        0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rax, rcx, rdx, r8, r9
-        0x48, 0x83, 0xEC, 0x28,                   // sub rsp, 0x28 (shadow space + alignment)
-        0x48, 0xB8                                // mov rax, ShiftCameraMatrix
-    };
-    std::memcpy(p, stub, sizeof(stub));
-    p += sizeof(stub);
-
-    uintptr_t fnAddr = reinterpret_cast<uintptr_t>(&ShiftCameraMatrix);
-    std::memcpy(p, &fnAddr, 8);
-    p += 8;
-
-    const uint8_t stubEnd[] = {
-        0xFF, 0xD0,                               // call rax
-        0x48, 0x83, 0xC4, 0x28,                   // add rsp, 0x28
-        0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, // pop r9, r8, rdx, rcx, rax
-        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00        // jmp [rip+0] -> target + 16
-    };
-    std::memcpy(p, stubEnd, sizeof(stubEnd));
-    p += sizeof(stubEnd);
-
-    uintptr_t retAddr = target + 16;
-    std::memcpy(p, &retAddr, 8);
-
-    // Patch target with 14-byte absolute jmp + 2 NOPs
-    DWORD oldProt;
-    VirtualProtect(reinterpret_cast<void*>(target), 16, PAGE_EXECUTE_READWRITE, &oldProt);
-    uint8_t jmpPatch[16] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
-    uintptr_t trampAddr = reinterpret_cast<uintptr_t>(g_Trampoline);
-    std::memcpy(&jmpPatch[6], &trampAddr, 8);
-    jmpPatch[14] = 0x90;
-    jmpPatch[15] = 0x90;
-    std::memcpy(reinterpret_cast<void*>(target), jmpPatch, 16);
-    VirtualProtect(reinterpret_cast<void*>(target), 16, oldProt, &oldProt);
-
-    return true;
+    g_LastRes = nullptr;
+    g_LastData = nullptr;
+    fpUnmap(ctx, res, sub);
 }
 
 DWORD WINAPI MainThread(LPVOID) {
-    Sleep(3000);
-    InstallCameraHook();
+    WriteLog("ShoulderOffset DLL attached!");
+    Sleep(2500);
+
+    WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0, 0, GetModuleHandleA(nullptr), nullptr, nullptr, nullptr, nullptr, "DummyDX11_2", nullptr };
+    RegisterClassExA(&wc);
+    HWND hwnd = CreateWindowA("DummyDX11_2", "", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain* sc = nullptr;
+    D3D_FEATURE_LEVEL fl;
+
+    if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx))) {
+        void** vtable = *reinterpret_cast<void***>(ctx);
+        DWORD oldProt;
+        VirtualProtect(&vtable[14], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt);
+        fpMap = reinterpret_cast<Map_t>(vtable[14]);
+        fpUnmap = reinterpret_cast<Unmap_t>(vtable[15]);
+        vtable[14] = reinterpret_cast<void*>(&DetourMap);
+        vtable[15] = reinterpret_cast<void*>(&DetourUnmap);
+        VirtualProtect(&vtable[14], sizeof(void*) * 2, oldProt, &oldProt);
+        WriteLog("D3D11 Map/Unmap hooked!");
+        sc->Release();
+        ctx->Release();
+        dev->Release();
+    }
+    DestroyWindow(hwnd);
 
     while (true) {
-        if (GetAsyncKeyState(VK_OEM_4) & 1) g_SideOffset += 0.05f; // '[' key
-        if (GetAsyncKeyState(VK_OEM_6) & 1) g_SideOffset -= 0.05f; // ']' key
-        if (GetAsyncKeyState(VK_OEM_5) & 1) g_Enabled = !g_Enabled; // '\' key
+        if (GetAsyncKeyState(VK_OEM_4) & 1) g_SideOffset -= 0.03f; // '[' shift character further left
+        if (GetAsyncKeyState(VK_OEM_6) & 1) g_SideOffset += 0.03f; // ']' shift character right
+        if (GetAsyncKeyState(VK_OEM_5) & 1) g_Enabled = !g_Enabled; // '\' toggle on/off
         Sleep(50);
     }
     return 0;
