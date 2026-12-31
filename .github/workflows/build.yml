@@ -7,10 +7,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile CustomCursor.dll
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl /O2 /LD dllmain.cpp user32.lib /Fe:CustomCursor.dll
+        run: g++ -O2 -shared -static -o CustomCursor.dll dllmain.cpp -luser32
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
