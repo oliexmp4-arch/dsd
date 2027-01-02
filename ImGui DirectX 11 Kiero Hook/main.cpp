@@ -1,7 +1,6 @@
 #include "includes.h"
 #include <psapi.h>
 #include <vector>
-#include <string>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -17,7 +16,6 @@ ID3D11RenderTargetView* mainRenderTargetView;
 bool init = false;
 bool showMenu = false;
 
-// --- DSR Memory & Function Pointers ---
 typedef void(__fastcall* tSetEventFlag)(uintptr_t eventFlagsPtr, int flagId, bool state);
 typedef void(__fastcall* tBonfireWarp)(uintptr_t bonfireWarpPtr, int bonfireId);
 
@@ -27,16 +25,14 @@ uintptr_t* pEventFlags = nullptr;
 
 uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
-    HMODULE hModule = GetModuleHandleA(NULL);
-    GetModuleInformation(GetCurrentProcess(), hModule, &modInfo, sizeof(MODULEINFO));
-
+    GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(NULL), &modInfo, sizeof(MODULEINFO));
     uintptr_t base = (uintptr_t)modInfo.lpBaseOfDll;
     uintptr_t size = (uintptr_t)modInfo.SizeOfImage;
-    size_t patternLen = strlen(mask);
+    size_t len = strlen(mask);
 
-    for (uintptr_t i = 0; i < size - patternLen; i++) {
+    for (uintptr_t i = 0; i < size - len; i++) {
         bool found = true;
-        for (size_t j = 0; j < patternLen; j++) {
+        for (size_t j = 0; j < len; j++) {
             if (mask[j] != '?' && pattern[j] != *(char*)(base + i + j)) {
                 found = false;
                 break;
@@ -47,45 +43,28 @@ uintptr_t FindPattern(const char* pattern, const char* mask) {
     return 0;
 }
 
-uintptr_t ResolveRelativePtr(uintptr_t address, int offset, int instrSize) {
-    if (!address) return 0;
-    int32_t relOffset = *(int32_t*)(address + offset);
-    return address + instrSize + relOffset;
+uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
+    if (!addr) return 0;
+    return addr + instrSize + *(int32_t*)(addr + offset);
 }
 
 void InitDSRHooks() {
-    // 1. EventFlags Global Pointer (DSR 1.03 / 1.03.1)
-    uintptr_t eventFlagAddr = FindPattern(
-        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2",
-        "xxx????xxxx?xxx"
-    );
+    uintptr_t eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
     if (!eventFlagAddr) {
-        eventFlagAddr = FindPattern(
-            "\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2",
-            "xxx????xxxxxx"
-        );
+        eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
     }
+
     if (eventFlagAddr) {
         pEventFlags = (uintptr_t*)ResolveRelativePtr(eventFlagAddr, 3, 7);
+        for (int i = 7; i < 40; i++) {
+            if (*(uint8_t*)(eventFlagAddr + i) == 0xE8) {
+                fnSetEventFlag = (tSetEventFlag)ResolveRelativePtr(eventFlagAddr + i, 1, 5);
+                break;
+            }
+        }
     }
 
-    // 2. SetEventFlag Function (DSR 1.03 / 1.03.1)
-    fnSetEventFlag = (tSetEventFlag)FindPattern(
-        "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x44\x8B\xC2\x8B\xFA\x48\x8B\xD9",
-        "xxxxxxxxxxxxxxxxxx"
-    );
-    if (!fnSetEventFlag) {
-        fnSetEventFlag = (tSetEventFlag)FindPattern(
-            "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x41\x0F\xB6\xF8\x8B\xF2",
-            "xxxxxxxxxxxxxxxxxxxxx"
-        );
-    }
-
-    // 3. BonfireWarp Function (Already confirmed OK!)
-    fnBonfireWarp = (tBonfireWarp)FindPattern(
-        "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9",
-        "xxxxxxxxxxxxxxx"
-    );
+    fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
 }
 
 struct BossEntry {
@@ -95,11 +74,11 @@ struct BossEntry {
 };
 
 std::vector<BossEntry> bosses = {
-    { "Knight Artorias",   1212960, { 11210001, 11210590, 11210591, 11210592 } },
-    { "Ornstein & Smough", 1512960, { 11510001, 11510590, 11510591, 11510592 } },
-    { "Asylum Demon",      1812960, { 16, 11810315, 11810590, 11810591 } },
-    { "Bell Gargoyles",    1012961, { 3, 11010590, 11010591, 11010592 } },
-    { "Great Grey Wolf Sif", 1202960, { 5, 11200590, 11200591 } }
+    { "Asylum Demon",        1812960, { 16, 11810315, 11810590, 11810591 } },
+    { "Bell Gargoyles",      1012961, { 3, 11010590, 11010591, 11010592 } },
+    { "Great Grey Wolf Sif", 1202960, { 5, 11200590, 11200591 } },
+    { "Ornstein & Smough",   1512960, { 11510001, 11510590, 11510591, 11510592 } },
+    { "Knight Artorias",     1212960, { 11210001, 11210590, 11210591, 11210592 } }
 };
 
 void TriggerBossRefight(const BossEntry& boss) {
@@ -111,15 +90,6 @@ void TriggerBossRefight(const BossEntry& boss) {
     fnBonfireWarp(0, boss.bonfireId);
     showMenu = false;
     ShowCursor(false);
-}
-
-void InitImGui() {
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.FontGlobalScale = 1.5f; // Makes text readable on 1080p/1440p
-    ImGui::StyleColorsDark();
-    ImGui_ImplWin32_Init(window);
-    ImGui_ImplDX11_Init(pDevice, pContext);
 }
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -147,7 +117,13 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             pDevice->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
             pBackBuffer->Release();
             oWndProc = (WNDPROC)SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc);
-            InitImGui();
+
+            ImGui::CreateContext();
+            ImGui::GetIO().FontGlobalScale = 1.5f;
+            ImGui::StyleColorsDark();
+            ImGui_ImplWin32_Init(window);
+            ImGui_ImplDX11_Init(pDevice, pContext);
+
             InitDSRHooks();
             init = true;
         }
@@ -159,15 +135,14 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ImGui::NewFrame();
 
     if (showMenu) {
-        ImGui::SetNextWindowSize(ImVec2(380, 320), ImGuiCond_FirstUseEver);
-        ImGui::Begin("DS Revamped - Boss Refight", &showMenu);
+        ImGui::Begin("DS Revamped - Boss Refight", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::Text("EventFlags Ptr: %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
         ImGui::Text("SetEventFlag:   %s", fnSetEventFlag ? "OK" : "MISSING");
         ImGui::Text("BonfireWarp:    %s", fnBonfireWarp ? "OK" : "MISSING");
         ImGui::Separator();
 
         for (const auto& boss : bosses) {
-            if (ImGui::Button(boss.name, ImVec2(340, 38))) {
+            if (ImGui::Button(boss.name, ImVec2(280, 36))) {
                 TriggerBossRefight(boss);
             }
         }
