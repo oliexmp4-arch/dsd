@@ -54,22 +54,34 @@ uintptr_t ResolveRelativePtr(uintptr_t address, int offset, int instrSize) {
 }
 
 void InitDSRHooks() {
-    // 1. EventFlags Base Pointer
+    // 1. EventFlags Global Pointer (DSR 1.03 / 1.03.1)
     uintptr_t eventFlagAddr = FindPattern(
-        "\x48\x8B\x0D\x00\x00\x00\x00\x99\x33\xC2\x2B\xC2\x8B\xC8",
-        "xxx????xxxxxxx"
+        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2",
+        "xxx????xxxx?xxx"
     );
+    if (!eventFlagAddr) {
+        eventFlagAddr = FindPattern(
+            "\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2",
+            "xxx????xxxxxx"
+        );
+    }
     if (eventFlagAddr) {
         pEventFlags = (uintptr_t*)ResolveRelativePtr(eventFlagAddr, 3, 7);
     }
 
-    // 2. SetEventFlag Function
+    // 2. SetEventFlag Function (DSR 1.03 / 1.03.1)
     fnSetEventFlag = (tSetEventFlag)FindPattern(
-        "\x48\x89\x5C\x24\x08\x44\x8B\xCA\x33\xD2",
-        "xxxxxxxxxx"
+        "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x44\x8B\xC2\x8B\xFA\x48\x8B\xD9",
+        "xxxxxxxxxxxxxxxxxx"
     );
+    if (!fnSetEventFlag) {
+        fnSetEventFlag = (tSetEventFlag)FindPattern(
+            "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x41\x0F\xB6\xF8\x8B\xF2",
+            "xxxxxxxxxxxxxxxxxxxxx"
+        );
+    }
 
-    // 3. BonfireWarp Function
+    // 3. BonfireWarp Function (Already confirmed OK!)
     fnBonfireWarp = (tBonfireWarp)FindPattern(
         "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9",
         "xxxxxxxxxxxxxxx"
@@ -83,8 +95,11 @@ struct BossEntry {
 };
 
 std::vector<BossEntry> bosses = {
-    { "Knight Artorias", 1212960, { 11210001, 11210590, 11210591, 11210592 } },
-    { "Ornstein & Smough", 1512960, { 11510001, 11510590, 11510591, 11510592 } }
+    { "Knight Artorias",   1212960, { 11210001, 11210590, 11210591, 11210592 } },
+    { "Ornstein & Smough", 1512960, { 11510001, 11510590, 11510591, 11510592 } },
+    { "Asylum Demon",      1812960, { 16, 11810315, 11810590, 11810591 } },
+    { "Bell Gargoyles",    1012961, { 3, 11010590, 11010591, 11010592 } },
+    { "Great Grey Wolf Sif", 1202960, { 5, 11200590, 11200591 } }
 };
 
 void TriggerBossRefight(const BossEntry& boss) {
@@ -95,10 +110,13 @@ void TriggerBossRefight(const BossEntry& boss) {
     }
     fnBonfireWarp(0, boss.bonfireId);
     showMenu = false;
+    ShowCursor(false);
 }
 
 void InitImGui() {
     ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.FontGlobalScale = 1.5f; // Makes text readable on 1080p/1440p
     ImGui::StyleColorsDark();
     ImGui_ImplWin32_Init(window);
     ImGui_ImplDX11_Init(pDevice, pContext);
@@ -141,7 +159,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ImGui::NewFrame();
 
     if (showMenu) {
-        ImGui::SetNextWindowSize(ImVec2(300, 220), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(380, 320), ImGuiCond_FirstUseEver);
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu);
         ImGui::Text("EventFlags Ptr: %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
         ImGui::Text("SetEventFlag:   %s", fnSetEventFlag ? "OK" : "MISSING");
@@ -149,7 +167,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         ImGui::Separator();
 
         for (const auto& boss : bosses) {
-            if (ImGui::Button(boss.name, ImVec2(250, 32))) {
+            if (ImGui::Button(boss.name, ImVec2(340, 38))) {
                 TriggerBossRefight(boss);
             }
         }
