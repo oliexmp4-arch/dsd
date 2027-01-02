@@ -17,72 +17,78 @@ ID3D11RenderTargetView* mainRenderTargetView;
 
 bool init = false;
 bool showMenu = false;
+bool showAllBosses = false;
 
-uintptr_t* pEventFlags = nullptr;
-uintptr_t addrEventWrapper = 0;
-uintptr_t addrSetEventCall = 0;
-uintptr_t addrBonfireWarp = 0;
-std::string statusMsg = "Ready (Safe Mode)";
-std::string asmDump = "";
+uintptr_t addrGetEventFlag = 0;
+uintptr_t addrSetEventFlag = 0;
+std::string statusMsg = "Ready";
+std::string setBytesDump = "";
 
-uintptr_t FindPattern(const char* pattern, const char* mask) {
+uintptr_t FindPattern(const char* pattern, const char* mask, uintptr_t startOffset = 0) {
     MODULEINFO modInfo = { 0 };
     GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(NULL), &modInfo, sizeof(MODULEINFO));
-    uintptr_t base = (uintptr_t)modInfo.lpBaseOfDll;
-    uintptr_t size = (uintptr_t)modInfo.SizeOfImage;
+    uintptr_t base = (uintptr_t)modInfo.lpBaseOfDll + startOffset;
+    uintptr_t end = (uintptr_t)modInfo.lpBaseOfDll + modInfo.SizeOfImage;
     size_t len = strlen(mask);
 
-    for (uintptr_t i = 0; i < size - len; i++) {
+    for (uintptr_t i = base; i < end - len; i++) {
         bool found = true;
         for (size_t j = 0; j < len; j++) {
-            if (mask[j] != '?' && pattern[j] != *(char*)(base + i + j)) {
+            if (mask[j] != '?' && pattern[j] != *(char*)(i + j)) {
                 found = false;
                 break;
             }
         }
-        if (found) return base + i;
+        if (found) return i;
     }
     return 0;
 }
 
-uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
-    if (!addr) return 0;
-    return addr + instrSize + *(int32_t*)(addr + offset);
-}
-
 void InitDSRHooks() {
-    addrEventWrapper = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
-    if (!addrEventWrapper) {
-        addrEventWrapper = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
+    // 1. Confirmed GetEventFlag wrapper (ends with 74 0A 44 8B C2 E9 ?? ?? ?? ?? 33 C0 C3)
+    addrGetEventFlag = FindPattern(
+        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x0A\x44\x8B\xC2\xE9\x00\x00\x00\x00\x33\xC0",
+        "xxx????xxxxxxxxx????xx"
+    );
+
+    // 2. Real SetEventFlag wrapper (void return: ends with C3 instead of 33 C0, takes flagId in ECX, state in EDX)
+    addrSetEventFlag = FindPattern(
+        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x45\x0F\xB6\xC8\x8B\xD1\xE9",
+        "xxx????xxxx?xxxxxxx"
+    );
+    if (!addrSetEventFlag) {
+        addrSetEventFlag = FindPattern(
+            "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x0A\x44\x8B\xC2\xE9\x00\x00\x00\x00\xC3",
+            "xxx????xxxxxxxxx????x"
+        );
     }
 
-    if (addrEventWrapper) {
-        pEventFlags = (uintptr_t*)ResolveRelativePtr(addrEventWrapper, 3, 7);
-
-        // Dump 24 bytes of the wrapper so we see the exact registers & call
+    if (addrSetEventFlag) {
         char buf[128] = { 0 };
         int pos = 0;
-        for (int i = 0; i < 24; i++) {
-            pos += sprintf_s(buf + pos, sizeof(buf) - pos, "%02X ", *(uint8_t*)(addrEventWrapper + i));
+        for (int i = 0; i < 22; i++) {
+            pos += sprintf_s(buf + pos, sizeof(buf) - pos, "%02X ", *(uint8_t*)(addrSetEventFlag + i));
         }
-        asmDump = buf;
-
-        for (int i = 7; i < 40; i++) {
-            if (*(uint8_t*)(addrEventWrapper + i) == 0xE8) {
-                addrSetEventCall = ResolveRelativePtr(addrEventWrapper + i, 1, 5);
-                break;
-            }
-        }
+        setBytesDump = buf;
     }
-
-    addrBonfireWarp = FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
 }
 
-// SEH-protected call tester (catches access violations instead of crashing the game)
-bool SafeCallWrapper(uintptr_t fnAddr, int flagId, bool state) {
-    if (!fnAddr) return false;
-    typedef void(__fastcall* tWrapper)(int flagId, bool state);
-    tWrapper fn = (tWrapper)fnAddr;
+bool SafeGetEventFlag(int flagId) {
+    if (!addrGetEventFlag) return false;
+    typedef bool(__fastcall* tGetFlag)(int flagId);
+    tGetFlag fn = (tGetFlag)addrGetEventFlag;
+    __try {
+        return fn(flagId);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeSetEventFlag(int flagId, bool state) {
+    if (!addrSetEventFlag) return false;
+    typedef void(__fastcall* tSetFlag)(int flagId, bool state);
+    tSetFlag fn = (tSetFlag)addrSetEventFlag;
     __try {
         fn(flagId, state);
         return true;
@@ -94,16 +100,22 @@ bool SafeCallWrapper(uintptr_t fnAddr, int flagId, bool state) {
 
 struct BossEntry {
     const char* name;
+    int deadFlag;
     int bonfireId;
     std::vector<int> resetFlags;
 };
 
 std::vector<BossEntry> bosses = {
-    { "Asylum Demon",        1812960, { 16, 11810315, 11810590, 11810591 } },
-    { "Bell Gargoyles",      1012961, { 3, 11010590, 11010591, 11010592 } },
-    { "Great Grey Wolf Sif", 1202960, { 5, 11200590, 11200591 } },
-    { "Ornstein & Smough",   1512960, { 11510001, 11510590, 11510591, 11510592 } },
-    { "Knight Artorias",     1212960, { 11210001, 11210590, 11210591, 11210592 } }
+    { "Asylum Demon",        16,       1812960, { 16, 11810315, 11810590, 11810591 } },
+    { "Taurus Demon",        11010901, 1012962, { 11010901, 11010590, 11010591 } },
+    { "Bell Gargoyles",      3,        1012961, { 3, 11010590, 11010591, 11010592 } },
+    { "Capra Demon",         11010902, 1012962, { 11010902, 11010593, 11010594 } },
+    { "Gaping Dragon",       2,        1002960, { 2, 11000590, 11000591 } },
+    { "Chaos Witch Quelaag", 9,        1402961, { 9, 11400590, 11400591 } },
+    { "Iron Golem",          11,       1502960, { 11, 11500590, 11500591 } },
+    { "Ornstein & Smough",   12,       1512960, { 12, 11510001, 11510590, 11510591, 11510592 } },
+    { "Great Grey Wolf Sif", 5,        1202960, { 5, 11200590, 11200591 } },
+    { "Knight Artorias",     11210001, 1212960, { 11210001, 11210590, 11210591, 11210592 } }
 };
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -164,24 +176,37 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     if (showMenu) {
         ImGui::SetNextWindowFocus();
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Text("Wrapper: %p | EventFlags: %p", (void*)addrEventWrapper, pEventFlags ? (void*)*pEventFlags : nullptr);
-        ImGui::Text("Bytes: %s", asmDump.c_str());
+        ImGui::Text("GetFlag: %s | SetFlag: %s",
+            addrGetEventFlag ? "OK" : "MISSING",
+            addrSetEventFlag ? "OK" : "MISSING");
+        if (!setBytesDump.empty()) {
+            ImGui::Text("SetBytes: %s", setBytesDump.c_str());
+        }
+        ImGui::Checkbox("Show All Bosses (Include Unbeaten)", &showAllBosses);
         ImGui::Separator();
 
+        int shownCount = 0;
         for (int i = 0; i < (int)bosses.size(); i++) {
-            std::string resetLabel = std::string("Test Reset: ") + bosses[i].name;
-            if (ImGui::Button(resetLabel.c_str(), ImVec2(360, 36))) {
-                // Call the wrapper directly (it loads pEventFlags into RCX itself!)
+            bool defeated = SafeGetEventFlag(bosses[i].deadFlag);
+            if (!defeated && !showAllBosses) continue;
+
+            shownCount++;
+            std::string btnLabel = std::string("Reset Boss: ") + bosses[i].name + (defeated ? " [Defeated]" : " [Alive]");
+            if (ImGui::Button(btnLabel.c_str(), ImVec2(420, 36))) {
                 bool ok = true;
                 for (int flag : bosses[i].resetFlags) {
-                    if (!SafeCallWrapper(addrEventWrapper, flag, false)) {
+                    if (!SafeSetEventFlag(flag, false)) {
                         ok = false;
                         break;
                     }
                 }
-                statusMsg = ok ? (std::string("SUCCESS: Reset ") + bosses[i].name)
-                               : "BLOCKED CRASH: Wrapper signature mismatch";
+                statusMsg = ok ? (std::string("SUCCESS: Reset ") + bosses[i].name + "!")
+                               : "BLOCKED CRASH: SetFlag mismatch";
             }
+        }
+
+        if (shownCount == 0) {
+            ImGui::Text("No defeated bosses detected yet.");
         }
 
         ImGui::Separator();
