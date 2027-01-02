@@ -17,7 +17,7 @@ ID3D11RenderTargetView* mainRenderTargetView;
 bool init = false;
 bool showMenu = false;
 
-// --- DSR v1.03 Memory & Function Pointers ---
+// --- DSR Memory & Function Pointers ---
 typedef void(__fastcall* tSetEventFlag)(uintptr_t eventFlagsPtr, int flagId, bool state);
 typedef void(__fastcall* tBonfireWarp)(uintptr_t bonfireWarpPtr, int bonfireId);
 
@@ -25,7 +25,6 @@ tSetEventFlag fnSetEventFlag = nullptr;
 tBonfireWarp fnBonfireWarp = nullptr;
 uintptr_t* pEventFlags = nullptr;
 
-// Simple AOB Scanner for DarkSoulsRemastered.exe
 uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
     HMODULE hModule = GetModuleHandleA(NULL);
@@ -55,16 +54,26 @@ uintptr_t ResolveRelativePtr(uintptr_t address, int offset, int instrSize) {
 }
 
 void InitDSRHooks() {
-    // EventFlags Base Pointer & SetEventFlag Function (DSR v1.03)
-    uintptr_t eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x99\x33\xC2\x2B\xC2\x8B\xC8", "xxx????xxxxxxx");
+    // 1. EventFlags Base Pointer
+    uintptr_t eventFlagAddr = FindPattern(
+        "\x48\x8B\x0D\x00\x00\x00\x00\x99\x33\xC2\x2B\xC2\x8B\xC8",
+        "xxx????xxxxxxx"
+    );
     if (eventFlagAddr) {
         pEventFlags = (uintptr_t*)ResolveRelativePtr(eventFlagAddr, 3, 7);
     }
 
-    fnSetEventFlag = (tSetEventFlag)FindPattern("\x48\x89\x5C\x24\x08\x44\x8B\xCA\x33\xD2", "xxxxxxxxxx");
+    // 2. SetEventFlag Function
+    fnSetEventFlag = (tSetEventFlag)FindPattern(
+        "\x48\x89\x5C\x24\x08\x44\x8B\xCA\x33\xD2",
+        "xxxxxxxxxx"
+    );
 
-    // BonfireWarp Function (DSR v1.03)
-    fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9\x85\xD2", "xxxxxxxxxxxxxxxxx");
+    // 3. BonfireWarp Function
+    fnBonfireWarp = (tBonfireWarp)FindPattern(
+        "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9",
+        "xxxxxxxxxxxxxxx"
+    );
 }
 
 struct BossEntry {
@@ -73,7 +82,6 @@ struct BossEntry {
     std::vector<int> resetFlags;
 };
 
-// Test entries (Artorias & O&S core arena flags)
 std::vector<BossEntry> bosses = {
     { "Knight Artorias", 1212960, { 11210001, 11210590, 11210591, 11210592 } },
     { "Ornstein & Smough", 1512960, { 11510001, 11510590, 11510591, 11510592 } }
@@ -91,8 +99,7 @@ void TriggerBossRefight(const BossEntry& boss) {
 
 void InitImGui() {
     ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
+    ImGui::StyleColorsDark();
     ImGui_ImplWin32_Init(window);
     ImGui_ImplDX11_Init(pDevice, pContext);
 }
@@ -100,6 +107,7 @@ void InitImGui() {
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_KEYDOWN && wParam == VK_F8) {
         showMenu = !showMenu;
+        ShowCursor(showMenu);
         return 0;
     }
     if (showMenu) {
@@ -132,15 +140,16 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::GetIO().MouseDrawCursor = showMenu;
-
     if (showMenu) {
+        ImGui::SetNextWindowSize(ImVec2(300, 220), ImGuiCond_FirstUseEver);
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu);
-        ImGui::Text("Hooks Ready: %s", (fnSetEventFlag && fnBonfireWarp) ? "YES" : "NO");
+        ImGui::Text("EventFlags Ptr: %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
+        ImGui::Text("SetEventFlag:   %s", fnSetEventFlag ? "OK" : "MISSING");
+        ImGui::Text("BonfireWarp:    %s", fnBonfireWarp ? "OK" : "MISSING");
         ImGui::Separator();
 
         for (const auto& boss : bosses) {
-            if (ImGui::Button(boss.name, ImVec2(220, 30))) {
+            if (ImGui::Button(boss.name, ImVec2(250, 32))) {
                 TriggerBossRefight(boss);
             }
         }
