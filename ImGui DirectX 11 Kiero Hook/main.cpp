@@ -22,6 +22,7 @@ typedef void(__fastcall* tBonfireWarp)(uintptr_t bonfireWarpPtr, int bonfireId);
 tSetEventFlag fnSetEventFlag = nullptr;
 tBonfireWarp fnBonfireWarp = nullptr;
 uintptr_t* pEventFlags = nullptr;
+uintptr_t* pBonfireWarp = nullptr;
 
 uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
@@ -49,6 +50,7 @@ uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
 }
 
 void InitDSRHooks() {
+    // 1. EventFlags & SetEventFlag
     uintptr_t eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
     if (!eventFlagAddr) {
         eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
@@ -64,7 +66,17 @@ void InitDSRHooks() {
         }
     }
 
+    // 2. BonfireWarp Function & Its Global Manager Pointer
     fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
+    
+    // Scan for the call site that loads RCX before calling BonfireWarp (DSR-Gadget BonfireWarp Ptr)
+    uintptr_t warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x8B\x53\x10\xE8", "xxx????xxxx");
+    if (!warpCallAddr) {
+        warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\xBA\x00\x00\x00\x00\xE8", "xxx????x????x");
+    }
+    if (warpCallAddr) {
+        pBonfireWarp = (uintptr_t*)ResolveRelativePtr(warpCallAddr, 3, 7);
+    }
 }
 
 struct BossEntry {
@@ -81,13 +93,18 @@ std::vector<BossEntry> bosses = {
     { "Knight Artorias",     1212960, { 11210001, 11210590, 11210591, 11210592 } }
 };
 
-void TriggerBossRefight(const BossEntry& boss) {
-    if (!pEventFlags || !*pEventFlags || !fnSetEventFlag || !fnBonfireWarp) return;
-
+void ResetFlagsOnly(const BossEntry& boss) {
+    if (!pEventFlags || !*pEventFlags || !fnSetEventFlag) return;
     for (int flag : boss.resetFlags) {
         fnSetEventFlag(*pEventFlags, flag, false);
     }
-    fnBonfireWarp(0, boss.bonfireId);
+}
+
+void TriggerBossRefight(const BossEntry& boss) {
+    ResetFlagsOnly(boss);
+    if (pBonfireWarp && *pBonfireWarp && fnBonfireWarp) {
+        fnBonfireWarp(*pBonfireWarp, boss.bonfireId);
+    }
     showMenu = false;
 }
 
@@ -149,14 +166,20 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     if (showMenu) {
         ImGui::SetNextWindowFocus();
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Text("EventFlags Ptr: %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
-        ImGui::Text("SetEventFlag:   %s", fnSetEventFlag ? "OK" : "MISSING");
-        ImGui::Text("BonfireWarp:    %s", fnBonfireWarp ? "OK" : "MISSING");
+        ImGui::Text("EventFlags:  %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
+        ImGui::Text("SetEvent:    %s", fnSetEventFlag ? "OK" : "MISSING");
+        ImGui::Text("Warp Ptr:    %s", (pBonfireWarp && *pBonfireWarp) ? "OK" : "MISSING");
+        ImGui::Text("BonfireWarp: %s", fnBonfireWarp ? "OK" : "MISSING");
         ImGui::Separator();
 
         for (const auto& boss : bosses) {
             if (ImGui::Button(boss.name, ImVec2(280, 36))) {
                 TriggerBossRefight(boss);
+            }
+            ImGui::SameLine();
+            std::string resetLabel = std::string("Reset Only##") + boss.name;
+            if (ImGui::Button(resetLabel.c_str(), ImVec2(140, 36))) {
+                ResetFlagsOnly(boss);
             }
         }
         ImGui::End();
