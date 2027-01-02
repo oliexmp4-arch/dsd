@@ -22,54 +22,66 @@ bool showAllBosses = false;
 uintptr_t addrGetEventFlag = 0;
 uintptr_t addrSetEventFlag = 0;
 std::string statusMsg = "Ready";
-std::string setBytesDump = "";
+std::string debugDump = "";
 
-uintptr_t FindPattern(const char* pattern, const char* mask, uintptr_t startOffset = 0) {
+uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
     GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(NULL), &modInfo, sizeof(MODULEINFO));
-    uintptr_t base = (uintptr_t)modInfo.lpBaseOfDll + startOffset;
-    uintptr_t end = (uintptr_t)modInfo.lpBaseOfDll + modInfo.SizeOfImage;
+    uintptr_t base = (uintptr_t)modInfo.lpBaseOfDll;
+    uintptr_t size = (uintptr_t)modInfo.SizeOfImage;
     size_t len = strlen(mask);
 
-    for (uintptr_t i = base; i < end - len; i++) {
+    for (uintptr_t i = 0; i < size - len; i++) {
         bool found = true;
         for (size_t j = 0; j < len; j++) {
-            if (mask[j] != '?' && pattern[j] != *(char*)(i + j)) {
+            if (mask[j] != '?' && pattern[j] != *(char*)(base + i + j)) {
                 found = false;
                 break;
             }
         }
-        if (found) return i;
+        if (found) return base + i;
     }
     return 0;
 }
 
+uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
+    if (!addr) return 0;
+    return addr + instrSize + *(int32_t*)(addr + offset);
+}
+
 void InitDSRHooks() {
-    // 1. Confirmed GetEventFlag wrapper (ends with 74 0A 44 8B C2 E9 ?? ?? ?? ?? 33 C0 C3)
+    // 1. Confirmed GetEventFlag wrapper (matched in earlier build!)
     addrGetEventFlag = FindPattern(
-        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x0A\x44\x8B\xC2\xE9\x00\x00\x00\x00\x33\xC0",
-        "xxx????xxxxxxxxx????xx"
+        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x0A\x44\x8B\xC2\xE9",
+        "xxx????xxxxxxxxx"
     );
 
-    // 2. Real SetEventFlag wrapper (void return: ends with C3 instead of 33 C0, takes flagId in ECX, state in EDX)
-    addrSetEventFlag = FindPattern(
-        "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x45\x0F\xB6\xC8\x8B\xD1\xE9",
-        "xxx????xxxx?xxxxxxx"
-    );
-    if (!addrSetEventFlag) {
-        addrSetEventFlag = FindPattern(
-            "\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x0A\x44\x8B\xC2\xE9\x00\x00\x00\x00\xC3",
-            "xxx????xxxxxxxxx????x"
-        );
-    }
+    if (addrGetEventFlag) {
+        uintptr_t targetGlobal = ResolveRelativePtr(addrGetEventFlag, 3, 7);
 
-    if (addrSetEventFlag) {
-        char buf[128] = { 0 };
-        int pos = 0;
-        for (int i = 0; i < 22; i++) {
-            pos += sprintf_s(buf + pos, sizeof(buf) - pos, "%02X ", *(uint8_t*)(addrSetEventFlag + i));
+        // Scan +/- 512 bytes around addrGetEventFlag for the twin SetEventFlag wrapper
+        // that loads the exact same global pointer (48 8B 0D ...)
+        for (int offset = -512; offset <= 512; offset++) {
+            if (offset == 0) continue;
+            uintptr_t candidate = addrGetEventFlag + offset;
+            if (*(uint8_t*)candidate == 0x48 &&
+                *(uint8_t*)(candidate + 1) == 0x8B &&
+                *(uint8_t*)(candidate + 2) == 0x0D) {
+                if (ResolveRelativePtr(candidate, 3, 7) == targetGlobal) {
+                    addrSetEventFlag = candidate;
+                    break;
+                }
+            }
         }
-        setBytesDump = buf;
+
+        if (addrSetEventFlag) {
+            char buf[128] = { 0 };
+            int pos = 0;
+            for (int i = 0; i < 20; i++) {
+                pos += sprintf_s(buf + pos, sizeof(buf) - pos, "%02X ", *(uint8_t*)(addrSetEventFlag + i));
+            }
+            debugDump = buf;
+        }
     }
 }
 
@@ -179,8 +191,8 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         ImGui::Text("GetFlag: %s | SetFlag: %s",
             addrGetEventFlag ? "OK" : "MISSING",
             addrSetEventFlag ? "OK" : "MISSING");
-        if (!setBytesDump.empty()) {
-            ImGui::Text("SetBytes: %s", setBytesDump.c_str());
+        if (!debugDump.empty()) {
+            ImGui::Text("SetBytes: %s", debugDump.c_str());
         }
         ImGui::Checkbox("Show All Bosses (Include Unbeaten)", &showAllBosses);
         ImGui::Separator();
