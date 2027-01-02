@@ -1,19 +1,26 @@
-name: Build DSR Mods
-on: [push]
+name: Build BossRush DLL
+
+on:
+  push:
+    branches: [ boss-rush ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Compile DLLs
-        run: |
-          g++ -O2 -shared -static -o CustomCursor.dll dllmain.cpp -luser32
-          g++ -O2 -shared -static -o ShoulderOffset.dll ShoulderOffset.cpp -luser32 -ld3d11 -ldxgi
-      - name: Upload DLLs
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build x64 Release DLL
+        run: msbuild "ImGui DirectX 11 Kiero Hook/ImGui DirectX 11 Kiero Hook.vcxproj" /p:Configuration=Release /p:Platform=x64
+
+      - name: Upload Compiled DLL
         uses: actions/upload-artifact@v4
         with:
-          name: DSR-Mods
-          path: |
-            CustomCursor.dll
-            ShoulderOffset.dll
+          name: BossRush-x64
+          path: "ImGui DirectX 11 Kiero Hook/x64/Release/*.dll"
