@@ -25,6 +25,11 @@ tBonfireWarp fnBonfireWarp = nullptr;
 uintptr_t* pEventFlags = nullptr;
 uintptr_t* pBonfireWarp = nullptr;
 
+// Thread-safe action queue (avoids calling game functions on the DX11 render thread)
+volatile int pendingBossIndex = -1;
+volatile bool pendingWarp = false;
+std::string statusMsg = "Ready";
+
 uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
     GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(NULL), &modInfo, sizeof(MODULEINFO));
@@ -67,7 +72,7 @@ void InitDSRHooks() {
     }
 
     fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
-    
+
     uintptr_t warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x8B\x53\x10\xE8", "xxx????xxxx");
     if (!warpCallAddr) {
         warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\xBA\x00\x00\x00\x00\xE8", "xxx????x????x");
@@ -91,19 +96,29 @@ std::vector<BossEntry> bosses = {
     { "Knight Artorias",     1212960, { 11210001, 11210590, 11210591, 11210592 } }
 };
 
-void ResetFlagsOnly(const BossEntry& boss) {
-    if (!pEventFlags || !*pEventFlags || !fnSetEventFlag) return;
+void ExecuteBossAction(int idx, bool doWarp) {
+    if (idx < 0 || idx >= (int)bosses.size()) return;
+    const BossEntry& boss = bosses[idx];
+
+    if (!pEventFlags || !*pEventFlags || !fnSetEventFlag) {
+        statusMsg = "Error: EventFlags not ready";
+        return;
+    }
+
     for (int flag : boss.resetFlags) {
         fnSetEventFlag(*pEventFlags, flag, false);
     }
-}
+    statusMsg = std::string("Reset flags for ") + boss.name;
 
-void TriggerBossRefight(const BossEntry& boss) {
-    ResetFlagsOnly(boss);
-    if (pBonfireWarp && *pBonfireWarp && fnBonfireWarp) {
-        fnBonfireWarp(*pBonfireWarp, boss.bonfireId);
+    if (doWarp) {
+        if (pBonfireWarp && *pBonfireWarp && fnBonfireWarp) {
+            Sleep(100);
+            fnBonfireWarp(*pBonfireWarp, boss.bonfireId);
+            statusMsg = std::string("Warped to ") + boss.name;
+        } else {
+            statusMsg = "Error: Warp pointer missing";
+        }
     }
-    showMenu = false;
 }
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -170,16 +185,22 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         ImGui::Text("BonfireWarp: %s", fnBonfireWarp ? "OK" : "MISSING");
         ImGui::Separator();
 
-        for (const auto& boss : bosses) {
-            if (ImGui::Button(boss.name, ImVec2(280, 36))) {
-                TriggerBossRefight(boss);
+        for (int i = 0; i < (int)bosses.size(); i++) {
+            if (ImGui::Button(bosses[i].name, ImVec2(280, 36))) {
+                pendingWarp = true;
+                pendingBossIndex = i;
+                showMenu = false;
             }
             ImGui::SameLine();
-            std::string resetLabel = std::string("Reset Only##") + boss.name;
+            std::string resetLabel = std::string("Reset Only##") + bosses[i].name;
             if (ImGui::Button(resetLabel.c_str(), ImVec2(140, 36))) {
-                ResetFlagsOnly(boss);
+                pendingWarp = false;
+                pendingBossIndex = i;
             }
         }
+
+        ImGui::Separator();
+        ImGui::Text("Status: %s", statusMsg.c_str());
         ImGui::End();
     }
 
@@ -197,6 +218,17 @@ DWORD WINAPI MainThread(LPVOID lpReserved) {
             init_hook = true;
         }
     } while (!init_hook);
+
+    // Worker loop executes queued boss resets/warps off the DX11 render thread
+    while (true) {
+        if (pendingBossIndex != -1) {
+            int idx = pendingBossIndex;
+            bool warp = pendingWarp;
+            pendingBossIndex = -1;
+            ExecuteBossAction(idx, warp);
+        }
+        Sleep(20);
+    }
     return TRUE;
 }
 
