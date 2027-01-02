@@ -1,6 +1,7 @@
 #include "includes.h"
 #include <psapi.h>
 #include <vector>
+#include <string>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -50,7 +51,6 @@ uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
 }
 
 void InitDSRHooks() {
-    // 1. EventFlags & SetEventFlag
     uintptr_t eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
     if (!eventFlagAddr) {
         eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
@@ -66,10 +66,8 @@ void InitDSRHooks() {
         }
     }
 
-    // 2. BonfireWarp Function & Its Global Manager Pointer
     fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
     
-    // Scan for the call site that loads RCX before calling BonfireWarp (DSR-Gadget BonfireWarp Ptr)
     uintptr_t warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x8B\x53\x10\xE8", "xxx????xxxx");
     if (!warpCallAddr) {
         warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\xBA\x00\x00\x00\x00\xE8", "xxx????x????x");
