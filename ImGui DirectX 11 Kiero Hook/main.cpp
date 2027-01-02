@@ -1,6 +1,9 @@
 #include "includes.h"
+#include <psapi.h>
 #include <vector>
 #include <string>
+
+#pragma comment(lib, "psapi.lib")
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -21,7 +24,6 @@ typedef void(__fastcall* tBonfireWarp)(uintptr_t bonfireWarpPtr, int bonfireId);
 tSetEventFlag fnSetEventFlag = nullptr;
 tBonfireWarp fnBonfireWarp = nullptr;
 uintptr_t* pEventFlags = nullptr;
-uintptr_t* pBonfireWarp = nullptr;
 
 // Simple AOB Scanner for DarkSoulsRemastered.exe
 uintptr_t FindPattern(const char* pattern, const char* mask) {
