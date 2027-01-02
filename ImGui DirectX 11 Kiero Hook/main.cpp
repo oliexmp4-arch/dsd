@@ -89,13 +89,11 @@ void TriggerBossRefight(const BossEntry& boss) {
     }
     fnBonfireWarp(0, boss.bonfireId);
     showMenu = false;
-    ShowCursor(false);
 }
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_KEYDOWN && wParam == VK_F8) {
         showMenu = !showMenu;
-        ShowCursor(showMenu);
         return 0;
     }
     if (showMenu) {
@@ -119,7 +117,9 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             oWndProc = (WNDPROC)SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc);
 
             ImGui::CreateContext();
-            ImGui::GetIO().FontGlobalScale = 1.5f;
+            ImGuiIO& io = ImGui::GetIO();
+            io.FontGlobalScale = 1.5f;
+            io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
             ImGui::StyleColorsDark();
             ImGui_ImplWin32_Init(window);
             ImGui_ImplDX11_Init(pDevice, pContext);
@@ -132,9 +132,22 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.MouseDrawCursor = showMenu;
+    if (showMenu) {
+        ClipCursor(NULL);
+        POINT pt;
+        if (GetCursorPos(&pt) && ScreenToClient(window, &pt)) {
+            io.MousePos = ImVec2((float)pt.x, (float)pt.y);
+        }
+        io.MouseDown[0] = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    }
+
     ImGui::NewFrame();
 
     if (showMenu) {
+        ImGui::SetNextWindowFocus();
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::Text("EventFlags Ptr: %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
         ImGui::Text("SetEventFlag:   %s", fnSetEventFlag ? "OK" : "MISSING");
