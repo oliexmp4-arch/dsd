@@ -2,6 +2,7 @@
 #include <psapi.h>
 #include <vector>
 #include <string>
+#include <cstdio>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -17,18 +18,12 @@ ID3D11RenderTargetView* mainRenderTargetView;
 bool init = false;
 bool showMenu = false;
 
-typedef void(__fastcall* tSetEventFlag)(uintptr_t eventFlagsPtr, int flagId, bool state);
-typedef void(__fastcall* tBonfireWarp)(uintptr_t bonfireWarpPtr, int bonfireId);
-
-tSetEventFlag fnSetEventFlag = nullptr;
-tBonfireWarp fnBonfireWarp = nullptr;
 uintptr_t* pEventFlags = nullptr;
-uintptr_t* pBonfireWarp = nullptr;
-
-// Thread-safe action queue (avoids calling game functions on the DX11 render thread)
-volatile int pendingBossIndex = -1;
-volatile bool pendingWarp = false;
-std::string statusMsg = "Ready";
+uintptr_t addrEventWrapper = 0;
+uintptr_t addrSetEventCall = 0;
+uintptr_t addrBonfireWarp = 0;
+std::string statusMsg = "Ready (Safe Mode)";
+std::string asmDump = "";
 
 uintptr_t FindPattern(const char* pattern, const char* mask) {
     MODULEINFO modInfo = { 0 };
@@ -56,29 +51,44 @@ uintptr_t ResolveRelativePtr(uintptr_t addr, int offset, int instrSize) {
 }
 
 void InitDSRHooks() {
-    uintptr_t eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
-    if (!eventFlagAddr) {
-        eventFlagAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
+    addrEventWrapper = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x48\x85\xC9\x74\x00\x44\x8B\xC2", "xxx????xxxx?xxx");
+    if (!addrEventWrapper) {
+        addrEventWrapper = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x45\x33\xC9\x44\x8B\xC2", "xxx????xxxxxx");
     }
 
-    if (eventFlagAddr) {
-        pEventFlags = (uintptr_t*)ResolveRelativePtr(eventFlagAddr, 3, 7);
+    if (addrEventWrapper) {
+        pEventFlags = (uintptr_t*)ResolveRelativePtr(addrEventWrapper, 3, 7);
+
+        // Dump 24 bytes of the wrapper so we see the exact registers & call
+        char buf[128] = { 0 };
+        int pos = 0;
+        for (int i = 0; i < 24; i++) {
+            pos += sprintf_s(buf + pos, sizeof(buf) - pos, "%02X ", *(uint8_t*)(addrEventWrapper + i));
+        }
+        asmDump = buf;
+
         for (int i = 7; i < 40; i++) {
-            if (*(uint8_t*)(eventFlagAddr + i) == 0xE8) {
-                fnSetEventFlag = (tSetEventFlag)ResolveRelativePtr(eventFlagAddr + i, 1, 5);
+            if (*(uint8_t*)(addrEventWrapper + i) == 0xE8) {
+                addrSetEventCall = ResolveRelativePtr(addrEventWrapper + i, 1, 5);
                 break;
             }
         }
     }
 
-    fnBonfireWarp = (tBonfireWarp)FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
+    addrBonfireWarp = FindPattern("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xDA\x48\x8B\xF9", "xxxxxxxxxxxxxxx");
+}
 
-    uintptr_t warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\x8B\x53\x10\xE8", "xxx????xxxx");
-    if (!warpCallAddr) {
-        warpCallAddr = FindPattern("\x48\x8B\x0D\x00\x00\x00\x00\xBA\x00\x00\x00\x00\xE8", "xxx????x????x");
+// SEH-protected call tester (catches access violations instead of crashing the game)
+bool SafeCallWrapper(uintptr_t fnAddr, int flagId, bool state) {
+    if (!fnAddr) return false;
+    typedef void(__fastcall* tWrapper)(int flagId, bool state);
+    tWrapper fn = (tWrapper)fnAddr;
+    __try {
+        fn(flagId, state);
+        return true;
     }
-    if (warpCallAddr) {
-        pBonfireWarp = (uintptr_t*)ResolveRelativePtr(warpCallAddr, 3, 7);
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -95,31 +105,6 @@ std::vector<BossEntry> bosses = {
     { "Ornstein & Smough",   1512960, { 11510001, 11510590, 11510591, 11510592 } },
     { "Knight Artorias",     1212960, { 11210001, 11210590, 11210591, 11210592 } }
 };
-
-void ExecuteBossAction(int idx, bool doWarp) {
-    if (idx < 0 || idx >= (int)bosses.size()) return;
-    const BossEntry& boss = bosses[idx];
-
-    if (!pEventFlags || !*pEventFlags || !fnSetEventFlag) {
-        statusMsg = "Error: EventFlags not ready";
-        return;
-    }
-
-    for (int flag : boss.resetFlags) {
-        fnSetEventFlag(*pEventFlags, flag, false);
-    }
-    statusMsg = std::string("Reset flags for ") + boss.name;
-
-    if (doWarp) {
-        if (pBonfireWarp && *pBonfireWarp && fnBonfireWarp) {
-            Sleep(100);
-            fnBonfireWarp(*pBonfireWarp, boss.bonfireId);
-            statusMsg = std::string("Warped to ") + boss.name;
-        } else {
-            statusMsg = "Error: Warp pointer missing";
-        }
-    }
-}
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_KEYDOWN && wParam == VK_F8) {
@@ -148,7 +133,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
             ImGui::CreateContext();
             ImGuiIO& io = ImGui::GetIO();
-            io.FontGlobalScale = 1.5f;
+            io.FontGlobalScale = 1.4f;
             io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
             ImGui::StyleColorsDark();
             ImGui_ImplWin32_Init(window);
@@ -179,23 +164,23 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     if (showMenu) {
         ImGui::SetNextWindowFocus();
         ImGui::Begin("DS Revamped - Boss Refight", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Text("EventFlags:  %s", (pEventFlags && *pEventFlags) ? "OK" : "MISSING");
-        ImGui::Text("SetEvent:    %s", fnSetEventFlag ? "OK" : "MISSING");
-        ImGui::Text("Warp Ptr:    %s", (pBonfireWarp && *pBonfireWarp) ? "OK" : "MISSING");
-        ImGui::Text("BonfireWarp: %s", fnBonfireWarp ? "OK" : "MISSING");
+        ImGui::Text("Wrapper: %p | EventFlags: %p", (void*)addrEventWrapper, pEventFlags ? (void*)*pEventFlags : nullptr);
+        ImGui::Text("Bytes: %s", asmDump.c_str());
         ImGui::Separator();
 
         for (int i = 0; i < (int)bosses.size(); i++) {
-            if (ImGui::Button(bosses[i].name, ImVec2(280, 36))) {
-                pendingWarp = true;
-                pendingBossIndex = i;
-                showMenu = false;
-            }
-            ImGui::SameLine();
-            std::string resetLabel = std::string("Reset Only##") + bosses[i].name;
-            if (ImGui::Button(resetLabel.c_str(), ImVec2(140, 36))) {
-                pendingWarp = false;
-                pendingBossIndex = i;
+            std::string resetLabel = std::string("Test Reset: ") + bosses[i].name;
+            if (ImGui::Button(resetLabel.c_str(), ImVec2(360, 36))) {
+                // Call the wrapper directly (it loads pEventFlags into RCX itself!)
+                bool ok = true;
+                for (int flag : bosses[i].resetFlags) {
+                    if (!SafeCallWrapper(addrEventWrapper, flag, false)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                statusMsg = ok ? (std::string("SUCCESS: Reset ") + bosses[i].name)
+                               : "BLOCKED CRASH: Wrapper signature mismatch";
             }
         }
 
@@ -218,17 +203,6 @@ DWORD WINAPI MainThread(LPVOID lpReserved) {
             init_hook = true;
         }
     } while (!init_hook);
-
-    // Worker loop executes queued boss resets/warps off the DX11 render thread
-    while (true) {
-        if (pendingBossIndex != -1) {
-            int idx = pendingBossIndex;
-            bool warp = pendingWarp;
-            pendingBossIndex = -1;
-            ExecuteBossAction(idx, warp);
-        }
-        Sleep(20);
-    }
     return TRUE;
 }
 
